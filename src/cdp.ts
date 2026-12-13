@@ -27,6 +27,40 @@ export class NotConnectedError extends Error {
   }
 }
 
+function openSocket(url: string): Promise<WebSocket> {
+  const ws = new WebSocket(url);
+  return new Promise((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(ws), { once: true });
+    ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
+  });
+}
+
+/**
+ * Content score used to pick the main window among candidate pages: rendered sidebar
+ * items dominate, button count breaks ties. Score >= 1000 means "sidebar rendered".
+ */
+async function probeScore(ws: WebSocket): Promise<number> {
+  const expr = `JSON.stringify({ s: document.querySelectorAll(".sand-agent-item[data-agent-id]").length, b: document.querySelectorAll("button").length })`;
+  const value = await new Promise<string>((resolve, reject) => {
+    const id = Math.floor(Math.random() * 1e9);
+    const onMessage = (ev: { data: string }) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id !== id) return;
+      ws.removeEventListener("message", onMessage);
+      resolve(msg.result?.result?.value ?? "{}");
+    };
+    ws.addEventListener("message", onMessage);
+    ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, returnByValue: true } }));
+    setTimeout(() => reject(new Error("probe timed out")), 4000);
+  });
+  try {
+    const sig = JSON.parse(value) as { s?: number; b?: number };
+    return (sig.s || 0) * 1000 + (sig.b || 0);
+  } catch {
+    return -1;
+  }
+}
+
 export class CDP {
   private ws: WebSocket;
   private nextId = 0;
@@ -53,15 +87,40 @@ export class CDP {
   static async connect(port = cdpPort()): Promise<CDP> {
     const targets = await listTargets(port);
     if (!targets) throw new NotConnectedError(port);
-    // The main window is the renderer page loaded from the app bundle.
-    const page = targets.find((t) => t.type === "page" && /app\.asar|\/renderer\/index\.html/.test(t.url));
-    if (!page) throw new Error(`Debug port ${port} is open, but no Grok Bot window was found on it.`);
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise<void>((resolve, reject) => {
-      ws.addEventListener("open", () => resolve(), { once: true });
-      ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
-    });
-    return new CDP(ws);
+    // Candidate pages served from the app bundle. Since Grok Bot 1.11.x the debug port also
+    // lists auxiliary pages under the same app.asar path (spotlight/element-pick overlays,
+    // chat popouts), so the first regex match is not necessarily the main window: rank
+    // renderer documents first, then pick by rendered content (sidebar items, buttons).
+    const pages = targets.filter((t) => t.type === "page" && /app\.asar|\/renderer\/index\.html/.test(t.url));
+    if (!pages.length) throw new Error(`Debug port ${port} is open, but no Grok Bot window was found on it.`);
+    const ranked = [
+      ...pages.filter((t) => /\/renderer\/index\.html/.test(t.url) && !/element-pick-overlay/.test(t.url)),
+      ...pages.filter((t) => !/\/renderer\/index\.html/.test(t.url)),
+    ];
+    let best: Target | null = null;
+    let bestScore = -1;
+    for (const cand of ranked.slice(0, 6)) {
+      let ws: WebSocket | null = null;
+      try {
+        ws = await openSocket(cand.webSocketDebuggerUrl);
+        const score = await probeScore(ws);
+        if (score > bestScore) {
+          bestScore = score;
+          best = cand;
+        }
+        if (score >= 1000) break; // sidebar rendered — this is the main window
+      } catch {
+        // candidate not reachable — keep probing
+      } finally {
+        try {
+          ws?.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (!best) throw new Error(`Debug port ${port} is open, but no Grok Bot window was found on it.`);
+    return new CDP(await openSocket(best.webSocketDebuggerUrl));
   }
 
   send<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {

@@ -182,7 +182,7 @@ Messages go through the app's normal send path, so they show up in your conversa
 
 | Platform | Status |
 | --- | --- |
-| macOS | Tested with Grok Bot 0.71.2 |
+| macOS | Tested with Grok Bot 0.71.2 and 1.11.1 |
 | Windows | Should work; untested. Set `GROKBOT_APP` if the app isn't in `%LOCALAPPDATA%\Programs\Grok Bot` |
 | Linux | Should work; untested. Set `GROKBOT_APP` to the binary path |
 
