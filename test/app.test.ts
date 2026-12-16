@@ -46,8 +46,8 @@ describe("processMatchArgs", () => {
     expect(processMatchArgs("linux")).toEqual(["-x", "grok-bot"]);
   });
 
-  test("on macOS keeps matching the app bundle's executable path", () => {
-    expect(processMatchArgs("darwin")).toEqual(["-f", "Grok Bot.app/Contents/MacOS/Grok Bot"]);
+  test("on macOS matches only the app's own process name too", () => {
+    expect(processMatchArgs("darwin")).toEqual(["-x", "Grok Bot"]);
   });
 });
 

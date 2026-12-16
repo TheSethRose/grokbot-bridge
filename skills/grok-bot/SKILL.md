@@ -32,7 +32,7 @@ grokbot status                                # connection check (includes usage
 
 The same actions are available as MCP tools: `grokbot_list_bots`, `grokbot_ask`, `grokbot_send`, `grokbot_wait`, `grokbot_read`, `grokbot_stop`, `grokbot_download`, `grokbot_routines`, `grokbot_usage`, `grokbot_create_bot`, `grokbot_update_bot`, `grokbot_delete_bot`. Use `-` as the message to read it from stdin, which is handy for long briefs. `--file` (repeatable, 25 MB each) attaches local files such as a brief, a CSV or a screenshot.
 
-- The first call may restart the Grok Bot app with a loopback-only debug port (`grokbot launch`). Cloud work isn't interrupted, but tell the user the first time it happens. `grokbot restore` restarts the app normally.
+- The first call may restart the Grok Bot app with a loopback-only debug port (`grokbot launch`). Cloud work isn't interrupted, but tell the user the first time it happens. `grokbot restore` restarts the app normally. If the user has installed `grokbot service`, there is no port: the first call starts Grok Bot through the service (restarting it if it was opened another way), `grokbot open` opens it, and `restore` isn't needed.
 - `ask` and `wait` exit `0` when the Bot has finished, `2` if it's still working at the timeout, and `3` if it's waiting for the user in the app (an approval card or a question). On `3`, tell the user what the Bot is waiting for; don't answer it yourself. Bots often acknowledge first ("On it, I'll report back") and then keep working, so a reply that's only an acknowledgment means: wait again. Don't resend the request.
 - Calls read the app's stores directly, so they don't switch the conversation on screen and can run side by side. `read` returns the whole history if you ask for it.
 
@@ -94,6 +94,6 @@ Write it like a brief to a teammate:
 
 ## Troubleshooting
 
-- `not reachable on debug port`: run `grokbot launch`. If the app isn't found, set `GROKBOT_APP` to its path.
+- `not reachable on debug port`: run `grokbot launch`, which also starts the service if it's installed. If the app isn't found, set `GROKBOT_APP` to its path.
 - `No Bots found` or `Couldn't reach Grok Bot's conversations`: the app is signed out or not showing its main window. Ask the user to open it.
 - The bridge uses the app's internal stores, which can change when Grok Bot updates. If the commands fail after an update, report it and suggest updating grokbot-bridge.
