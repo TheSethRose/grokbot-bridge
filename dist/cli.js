@@ -30,27 +30,35 @@ class NotConnectedError extends Error {
     this.name = "NotConnectedError";
   }
 }
+var PROBE_TIMEOUT_MS = 4000;
 function openSocket(url) {
   const ws = new WebSocket(url);
   return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("Timed out opening the CDP websocket"));
+      ws.close();
+    }, PROBE_TIMEOUT_MS);
     ws.addEventListener("open", () => resolve(ws), { once: true });
     ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
+    ws.addEventListener("open", () => clearTimeout(timer), { once: true });
+    ws.addEventListener("error", () => clearTimeout(timer), { once: true });
   });
 }
 async function probeScore(ws) {
   const expr = `JSON.stringify({ s: document.querySelectorAll(".sand-agent-item[data-agent-id]").length, b: document.querySelectorAll("button").length })`;
   const value = await new Promise((resolve, reject) => {
     const id = Math.floor(Math.random() * 1e9);
+    const timer = setTimeout(() => reject(new Error("probe timed out")), PROBE_TIMEOUT_MS);
     const onMessage = (ev) => {
       const msg = JSON.parse(String(ev.data));
       if (msg.id !== id)
         return;
+      clearTimeout(timer);
       ws.removeEventListener("message", onMessage);
       resolve(msg.result?.result?.value ?? "{}");
     };
     ws.addEventListener("message", onMessage);
     ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, returnByValue: true } }));
-    setTimeout(() => reject(new Error("probe timed out")), 4000);
   });
   try {
     const sig = JSON.parse(value);
@@ -234,8 +242,8 @@ Set GROKBOT_APP to its path.`);
 async function isRunning() {
   try {
     if (process.platform === "win32") {
-      const { stdout: stdout2 } = await run("tasklist", ["/FI", `IMAGENAME eq ${PROCESS_NAME}.exe`, "/NH"]);
-      return stdout2.includes(PROCESS_NAME);
+      const { stdout } = await run("tasklist", ["/FI", `IMAGENAME eq ${PROCESS_NAME}.exe`, "/NH"]);
+      return stdout.includes(PROCESS_NAME);
     }
     if (process.platform === "darwin") {
       await run("pgrep", processMatchArgs(process.platform));
@@ -289,9 +297,12 @@ async function launch() {
   throw new Error(`Grok Bot started but debug port ${port} never opened.`);
 }
 async function waitForMainWindow(port) {
-  for (let i = 0;i < 120; i++) {
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
     const cdp = await CDP.connect(port).catch(() => null);
+    const timer = setTimeout(() => cdp?.close(), 4000);
     const ready = cdp ? await cdp.eval(APP_READY).catch(() => false) : false;
+    clearTimeout(timer);
     cdp?.close();
     if (ready)
       return;
@@ -803,10 +814,10 @@ var PAGE_ROUTINES = `async (op, id, arg) => {
 function asleepMessage(bot, phase) {
   return `${bot}'s computer is asleep (Grok Bot phase "${phase}"), so Grok Bot can't show its routines right now. It wakes the next time you open Grok Bot. Routine changes still work: they go through the Bot.`;
 }
-async function pageOp(cdp, op2, bot, arg) {
-  const r = await cdp.call(PAGE_ROUTINES, op2, bot.id, arg ?? null);
+async function pageOp(cdp, op, bot, arg) {
+  const r = await cdp.call(PAGE_ROUTINES, op, bot.id, arg ?? null);
   if (r.asleep !== undefined) {
-    throw new Error(op2 === "run" ? `${bot.name}'s computer is asleep, and Bots can't start a routine on demand. It will run on its schedule, or run this again after you next open Grok Bot.` : asleepMessage(bot.name, r.asleep));
+    throw new Error(op === "run" ? `${bot.name}'s computer is asleep, and Bots can't start a routine on demand. It will run on its schedule, or run this again after you next open Grok Bot.` : asleepMessage(bot.name, r.asleep));
   }
   if (r.error !== undefined)
     throw new Error(r.error);
@@ -1121,11 +1132,11 @@ async function callTool(name, args) {
     case "grokbot_create_bot":
       return withApp((c) => createBot(c, { name: str("name"), description: opt("description") }));
     case "grokbot_update_bot": {
-      const name2 = opt("name");
+      const name = opt("name");
       const description = opt("description");
-      if (name2 === undefined && description === undefined)
+      if (name === undefined && description === undefined)
         throw new Error('Pass "name" or "description" to change.');
-      return withApp((c) => updateBot(c, str("bot"), { name: name2, description }));
+      return withApp((c) => updateBot(c, str("bot"), { name, description }));
     }
     case "grokbot_delete_bot":
       if (str("confirm") !== str("bot"))
@@ -1464,9 +1475,9 @@ ${formatUsage(s.usage)}` : ""}`);
       if (!bot)
         throw new Error("Usage: grokbot routines <bot> | routines add|run|enable|disable|remove <bot> ...");
       if (action === "list") {
-        const r2 = await withApp2((c) => listRoutines(c, bot));
-        return out(r2, () => r2.routines.length ? r2.routines.map(formatRoutine).join(`
-`) : `${r2.bot} has no routines.`);
+        const r = await withApp2((c) => listRoutines(c, bot));
+        return out(r, () => r.routines.length ? r.routines.map(formatRoutine).join(`
+`) : `${r.bot} has no routines.`);
       }
       const timing = {
         timeoutMs: positiveNumber(flags.timeout, "timeout", 300) * 1000,
@@ -1479,8 +1490,8 @@ ${formatUsage(s.usage)}` : ""}`);
         const prompt = str(flags.prompt) === "-" ? await readMessage(["-"]) : str(flags.prompt);
         if (!name || !schedule || !prompt)
           throw new Error('Usage: grokbot routines add <bot> --name <name> --schedule "<cron>" --prompt <text> [--disabled]');
-        const r2 = await withApp2((c) => changeRoutine(c, bot, "add", { name, schedule, prompt, enabled: !flags.disabled }, timing));
-        return printChange(r2, "Added", !!flags.json);
+        const r = await withApp2((c) => changeRoutine(c, bot, "add", { name, schedule, prompt, enabled: !flags.disabled }, timing));
+        return printChange(r, "Added", !!flags.json);
       }
       const routine = rest.join(" ").trim();
       if (!routine)
@@ -1488,8 +1499,8 @@ ${formatUsage(s.usage)}` : ""}`);
       if (action === "remove" && !flags.yes)
         throw new Error(`This permanently deletes the routine "${routine}". Run again with --yes to confirm.`);
       if (action === "run") {
-        const r2 = await withApp2((c) => runRoutine(c, bot, routine));
-        return out(r2, () => `Started ${r2.routine.name} for ${r2.bot}. Run \`grokbot wait ${r2.bot}\` for the result.`);
+        const r = await withApp2((c) => runRoutine(c, bot, routine));
+        return out(r, () => `Started ${r.routine.name} for ${r.bot}. Run \`grokbot wait ${r.bot}\` for the result.`);
       }
       const r = await withApp2((c) => changeRoutine(c, bot, action, routine, timing));
       return printChange(r, { enable: "Turned on", disable: "Turned off", remove: "Deleted" }[action], !!flags.json);

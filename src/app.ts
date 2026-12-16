@@ -124,9 +124,13 @@ export async function launch(): Promise<LaunchResult> {
 // restart failed with "Couldn't reach Grok Bot's conversations". On timeout we return anyway and let
 // that command report the real problem (signed out, no Bots, changed app version).
 async function waitForMainWindow(port: number): Promise<void> {
-  for (let i = 0; i < 120; i++) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
     const cdp = await CDP.connect(port).catch(() => null);
+    // Closing the connection rejects an eval the renderer never answers.
+    const timer = setTimeout(() => cdp?.close(), 4000);
     const ready = cdp ? await cdp.eval<boolean>(APP_READY).catch(() => false) : false;
+    clearTimeout(timer);
     cdp?.close();
     if (ready) return;
     await sleep(250);

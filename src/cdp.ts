@@ -27,11 +27,19 @@ export class NotConnectedError extends Error {
   }
 }
 
+const PROBE_TIMEOUT_MS = 4000;
+
 function openSocket(url: string): Promise<WebSocket> {
   const ws = new WebSocket(url);
-  return new Promise((resolve, reject) => {
+  return new Promise<WebSocket>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("Timed out opening the CDP websocket"));
+      ws.close();
+    }, PROBE_TIMEOUT_MS);
     ws.addEventListener("open", () => resolve(ws), { once: true });
     ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
+    ws.addEventListener("open", () => clearTimeout(timer), { once: true });
+    ws.addEventListener("error", () => clearTimeout(timer), { once: true });
   });
 }
 
@@ -43,15 +51,16 @@ async function probeScore(ws: WebSocket): Promise<number> {
   const expr = `JSON.stringify({ s: document.querySelectorAll(".sand-agent-item[data-agent-id]").length, b: document.querySelectorAll("button").length })`;
   const value = await new Promise<string>((resolve, reject) => {
     const id = Math.floor(Math.random() * 1e9);
+    const timer = setTimeout(() => reject(new Error("probe timed out")), PROBE_TIMEOUT_MS);
     const onMessage = (ev: { data: string }) => {
       const msg = JSON.parse(String(ev.data));
       if (msg.id !== id) return;
+      clearTimeout(timer);
       ws.removeEventListener("message", onMessage);
       resolve(msg.result?.result?.value ?? "{}");
     };
     ws.addEventListener("message", onMessage);
     ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, returnByValue: true } }));
-    setTimeout(() => reject(new Error("probe timed out")), 4000);
   });
   try {
     const sig = JSON.parse(value) as { s?: number; b?: number };
