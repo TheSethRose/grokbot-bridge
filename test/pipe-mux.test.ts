@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { PipeMux } from "../src/pipe-mux.ts";
+import { PassThrough } from "node:stream";
+import { onFrames, PipeMux } from "../src/pipe-mux.ts";
 
 // The service owns the one CDP pipe to Grok Bot; each connected CLI or MCP process is a client.
 function setup() {
@@ -62,8 +63,23 @@ describe("PipeMux", () => {
     const a = inbox();
 
     mux.fromClient(a.id, "not json");
+    mux.fromClient(a.id, "null");
 
     expect(toBrowser).toEqual([]);
     expect(a.got[0]).toMatchObject({ error: { message: expect.stringContaining("not json") } });
+    expect(a.got[1]).toMatchObject({ error: { message: expect.stringContaining("null") } });
   });
+});
+
+test("onFrames keeps a character that is split between two reads", async () => {
+  const stream = new PassThrough();
+  const got: string[] = [];
+  onFrames(stream, (text) => got.push(text));
+  const bytes = Buffer.from("café\0👍\0");
+
+  for (const byte of bytes) stream.write(Buffer.from([byte]));
+  stream.end();
+  await new Promise((resolve) => stream.once("end", resolve));
+
+  expect(got).toEqual(["café", "👍"]);
 });

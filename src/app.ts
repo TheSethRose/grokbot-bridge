@@ -46,9 +46,10 @@ export function linuxAppCandidates(home: string): string[] {
 
 /** pgrep/pkill arguments that match the running app and nothing else. */
 export function processMatchArgs(platform: NodeJS.Platform): string[] {
-  if (platform === "darwin") return ["-f", "Grok Bot.app/Contents/MacOS/Grok Bot"];
-  // The .deb, .rpm and AppImage builds all run an executable named grok-bot. A -f pattern would also
-  // match unrelated command lines that mention it (an editor, a shell, a wrapper script) and pkill them.
+  // Match the process name exactly (on Linux the .deb, .rpm and AppImage builds all run grok-bot). A -f
+  // pattern would also match unrelated command lines that mention it (an editor, a shell, a wrapper
+  // script): pkill would kill them, and the service would think the app is already open.
+  if (platform === "darwin") return ["-x", PROCESS_NAME];
   return ["-x", "grok-bot"];
 }
 
@@ -104,10 +105,45 @@ function start(app: string, args: string[]): void {
 export type LaunchResult = { port: number; restarted: boolean; service?: boolean };
 
 export const SERVICE_UNIT = "grokbot.service";
+export const SERVICE_LABEL = "grokbot-bridge.service";
 
-/** Where `grokbot service install` writes the systemd --user unit. */
+/** Where `grokbot service install` writes the launchd agent (macOS) or systemd --user unit (Linux). */
 export function serviceUnitPath(): string {
+  if (process.platform === "darwin") return join(homedir(), "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
   return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "systemd", "user", SERVICE_UNIT);
+}
+
+/** The service's own log on macOS. On Linux it's in the journal. */
+export const SERVICE_LOG = join(homedir(), ".grokbot-bridge", "service.log");
+
+function serviceInstalled(): boolean {
+  return (process.platform === "darwin" || process.platform === "linux") && existsSync(serviceUnitPath());
+}
+
+/** Start the installed service and wait until it accepts connections and the main window is up. */
+export async function startService(): Promise<void> {
+  if (!serviceInstalled()) throw new Error("The grokbot service isn't installed. Run: grokbot service install");
+  if (process.platform === "darwin") {
+    const domain = `gui/${process.getuid?.()}`;
+    // Reload the agent so a reinstall takes effect. Unloading finishes in the background, so loading may need a retry.
+    await run("launchctl", ["bootout", `${domain}/${SERVICE_LABEL}`]).catch(() => {});
+    for (let i = 0; ; i++) {
+      try {
+        await run("launchctl", ["bootstrap", domain, serviceUnitPath()]);
+        break;
+      } catch (e) {
+        if (i >= 10) throw e;
+        await sleep(500);
+      }
+    }
+    await run("launchctl", ["kickstart", `${domain}/${SERVICE_LABEL}`]);
+  } else await run("systemctl", ["--user", "start", SERVICE_UNIT]);
+  for (let i = 0; i < 120 && !(await serviceAvailable()); i++) await sleep(250);
+  if (!(await serviceAvailable())) {
+    const log = process.platform === "darwin" ? SERVICE_LOG : `journalctl --user -u ${SERVICE_UNIT}`;
+    throw new Error(`The grokbot service didn't come up. See: ${log}`);
+  }
+  await waitForMainWindow(cdpPort());
 }
 
 export type LaunchPlan = "use-service" | "start-service" | "use-port" | "restart-with-port";
@@ -127,21 +163,20 @@ export async function launch(): Promise<LaunchResult> {
   const port = cdpPort();
   const plan = launchPlan({
     serviceUp: await serviceAvailable(),
-    serviceInstalled: process.platform === "linux" && existsSync(serviceUnitPath()),
+    serviceInstalled: serviceInstalled(),
     portOpen: (await listTargets(port)) !== null,
   });
   if (plan === "use-service") return { port, restarted: false, service: true };
   if (plan === "use-port") return { port, restarted: false };
   // Either way the app restarts: the service can only own a Grok Bot it starts itself.
+  // Find the app before quitting it, so a wrong path doesn't leave it closed.
+  const app = plan === "restart-with-port" ? findApp() : null;
   await quit();
-  if (plan === "start-service") {
-    await run("systemctl", ["--user", "start", SERVICE_UNIT]);
-    for (let i = 0; i < 120 && !(await serviceAvailable()); i++) await sleep(250);
-    if (!(await serviceAvailable())) throw new Error(`${SERVICE_UNIT} didn't come up. See: journalctl --user -u ${SERVICE_UNIT}`);
-    await waitForMainWindow(port);
+  if (!app) {
+    await startService();
     return { port, restarted: true, service: true };
   }
-  start(findApp(), [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"]);
+  start(app, [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"]);
   for (let i = 0; i < 80; i++) {
     if (await listTargets(port)) {
       await waitForMainWindow(port);

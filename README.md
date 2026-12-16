@@ -81,6 +81,8 @@ Every command except `status` and `restore` calls `launch` for you if the app is
 | `grokbot status` | Check the connection and show usage |
 | `grokbot launch` | Restart Grok Bot with the debug port (127.0.0.1 only) |
 | `grokbot restore` | Restart Grok Bot normally, closing the port |
+| `grokbot service install` | Set up the [service](#no-debug-port-grokbot-service-macos-and-linux) that replaces the port |
+| `grokbot open [url]` | Open Grok Bot through the service |
 | `grokbot mcp` | Run as an MCP server over stdio |
 
 Options: `--json` for machine-readable output, `--file <path>` to attach a file to `ask` or `send` (repeat it for several, 25 MB each), `--timeout <sec>` for `ask` (default 300) and `wait` (default 1800), `--settle <sec>` for how long a Bot must stay idle before its reply counts as finished (default 8), `--quiet` to stop progress lines on stderr. Pass `-` as the message to read it from stdin.
@@ -89,16 +91,38 @@ Options: `--json` for machine-readable output, `--file <path>` to attach a file 
 
 In `--json` output, file messages carry a `file` field (`name`, and `path` on the Bot's computer); pass their `key` to `download`. Schedules are standard 5-field cron, for example `"0 9 * * 1-5"` for 9:00 on weekdays.
 
-### No debug port: `grokbot service` (Linux)
+### No debug port: `grokbot service` (macOS and Linux)
 
-Instead of restarting Grok Bot with a port and closing it later, you can let a small service open Grok Bot with Chromium's `--remote-debugging-pipe`. There is no port at all: the service holds the app's debug pipe and shares it over a Unix socket in `$XDG_RUNTIME_DIR/grokbot/` that only your user can open (folder `0700`, socket `0600`). Every CLI run and MCP server connects through it, several at once, and nothing ever restarts the app.
+By default the bridge restarts Grok Bot with a debug port that stays open until `grokbot restore`. You can instead let a small service open Grok Bot with Chromium's `--remote-debugging-pipe`, which opens no port. The service shares that pipe over a Unix socket that only your user can open (folder `0700`, socket `0600`), in `$XDG_RUNTIME_DIR/grokbot/` on Linux and `~/.grokbot-bridge/` on macOS. CLI runs and MCP servers can all use it at the same time.
+
+On macOS:
 
 ```sh
-grokbot service install        # writes ~/.config/systemd/user/grokbot.service (set GROKBOT_APP first to use your own launcher)
+grokbot service install        # writes ~/Library/LaunchAgents/grokbot-bridge.service.plist
+grokbot open                   # opens Grok Bot through the service
+```
+
+On Linux:
+
+```sh
+grokbot service install        # writes ~/.config/systemd/user/grokbot.service
 systemctl --user daemon-reload && systemctl --user enable --now grokbot.service
 ```
 
-Grok Bot closes when the pipe's owner goes away, so the service has to own the app: quit Grok Bot and it stops too (it isn't reopened behind your back). Point your desktop launcher at `grokbot open %U` so opening Grok Bot from the menu starts it through the service, or hands a `grokbot://` link to the open window. Remove any autostart entry that opens Grok Bot directly; the service starts with your graphical session.
+Set `GROKBOT_APP` before `install` if the app isn't in a usual place.
+
+The service has to start Grok Bot itself. If you open the app another way (from the Dock, for example), the next command restarts it once through the service. Open it with `grokbot open` to avoid that. On Linux, point your desktop launcher at `grokbot open %U` and remove any autostart entry that opens Grok Bot directly, because the service starts with your graphical session. On macOS the service starts only when a command or `grokbot open` needs it.
+
+When you quit Grok Bot, the service stops too and doesn't reopen it. On macOS, a permission request that Grok Bot makes while it runs this way, such as for the microphone, may name `node` instead of Grok Bot.
+
+To remove the service and go back to the debug port:
+
+```sh
+# macOS
+launchctl bootout gui/$(id -u)/grokbot-bridge.service; rm ~/Library/LaunchAgents/grokbot-bridge.service.plist
+# Linux
+systemctl --user disable --now grokbot.service; rm ~/.config/systemd/user/grokbot.service
+```
 
 ### Getting told when a Bot replies
 

@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { onFrames } from "./pipe-mux.ts";
 
 export const DEFAULT_PORT = 9333;
 
@@ -25,11 +26,11 @@ export async function listTargets(port = cdpPort()): Promise<Target[] | null> {
   }
 }
 
-/** Where `grokbot service` listens. The folder is 0700 and the socket 0600: only your user gets in. */
+/** Where `grokbot service` listens (not ~/.grokbot, which is Grok Bot's own data folder). The folder is 0700 and the socket 0600: only your user gets in. */
 export function serviceSocketPath(): string {
   if (process.env.GROKBOT_SOCKET) return process.env.GROKBOT_SOCKET;
   const runtime = process.env.XDG_RUNTIME_DIR;
-  return runtime ? join(runtime, "grokbot", "cdp.sock") : join(homedir(), ".grokbot", "cdp.sock");
+  return runtime ? join(runtime, "grokbot", "cdp.sock") : join(homedir(), ".grokbot-bridge", "cdp.sock");
 }
 
 type Transport = { send(text: string): void; close(): void; onMessage(cb: (text: string) => void): void; onClose(cb: () => void): void };
@@ -37,15 +38,9 @@ type Transport = { send(text: string): void; close(): void; onMessage(cb: (text:
 function socketTransport(path: string): Promise<Transport> {
   return new Promise((resolve, reject) => {
     const sock = createConnection(path);
-    let buf = "";
     const listeners: ((text: string) => void)[] = [];
-    sock.on("data", (d) => {
-      buf += d.toString("utf8");
-      for (let i = buf.indexOf("\0"); i >= 0; i = buf.indexOf("\0")) {
-        const text = buf.slice(0, i);
-        buf = buf.slice(i + 1);
-        for (const l of listeners) l(text);
-      }
+    onFrames(sock, (text) => {
+      for (const l of listeners) l(text);
     });
     sock.once("error", reject);
     sock.once("connect", () =>
@@ -80,56 +75,60 @@ export async function serviceAvailable(): Promise<boolean> {
   }
 }
 
-// The main window is the renderer page loaded from the app bundle.
-const isMainWindow = (t: { type: string; url: string }) => t.type === "page" && /app\.asar|\/renderer\/index\.html/.test(t.url);
+const PROBE_TIMEOUT_MS = 4000;
+
+function withTimeout<T>(work: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out ${what}`)), PROBE_TIMEOUT_MS);
+  });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+
+function openSocket(url: string): Promise<WebSocket> {
+  const ws = new WebSocket(url);
+  const opened = new Promise<WebSocket>((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(ws), { once: true });
+    ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
+  });
+  return withTimeout(opened, "opening the CDP websocket").catch((e) => {
+    ws.close();
+    throw e;
+  });
+}
+
+/** Page-side score for finding the main window: sidebar items dominate, button count breaks ties. */
+const WINDOW_SCORE = `document.querySelectorAll(".sand-agent-item[data-agent-id]").length * 1000 + document.querySelectorAll("button").length`;
+
+/**
+ * Pick the main window. Since Grok Bot 1.11.x the app also has auxiliary pages under the same
+ * app.asar path (spotlight/element-pick overlays, chat popouts), so the first match isn't
+ * necessarily the main window: try renderer documents first, then pick by rendered content.
+ */
+export async function pickWindow<T extends { type: string; url: string }>(
+  targets: T[],
+  score: (t: T) => Promise<number>,
+): Promise<T | null> {
+  const isRenderer = (t: T) => /\/renderer\/index\.html/.test(t.url);
+  const pages = targets.filter((t) => t.type === "page" && (isRenderer(t) || /app\.asar/.test(t.url)));
+  let best: T | null = null;
+  let bestScore = -1;
+  for (const page of [...pages.filter(isRenderer), ...pages.filter((t) => !isRenderer(t))].slice(0, 6)) {
+    // A page that can't be reached or doesn't answer is skipped.
+    const n = await score(page).catch(() => -1);
+    if (n > bestScore) {
+      bestScore = n;
+      best = page;
+    }
+    if (n >= 1000) break;
+  }
+  return best;
+}
 
 export class NotConnectedError extends Error {
   constructor(port: number) {
     super(`Grok Bot isn't reachable on debug port ${port}. Run \`grokbot launch\` first.`);
     this.name = "NotConnectedError";
-  }
-}
-
-const PROBE_TIMEOUT_MS = 4000;
-
-function openSocket(url: string): Promise<WebSocket> {
-  const ws = new WebSocket(url);
-  return new Promise<WebSocket>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error("Timed out opening the CDP websocket"));
-      ws.close();
-    }, PROBE_TIMEOUT_MS);
-    ws.addEventListener("open", () => resolve(ws), { once: true });
-    ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
-    ws.addEventListener("open", () => clearTimeout(timer), { once: true });
-    ws.addEventListener("error", () => clearTimeout(timer), { once: true });
-  });
-}
-
-/**
- * Content score used to pick the main window among candidate pages: rendered sidebar
- * items dominate, button count breaks ties. Score >= 1000 means "sidebar rendered".
- */
-async function probeScore(ws: WebSocket): Promise<number> {
-  const expr = `JSON.stringify({ s: document.querySelectorAll(".sand-agent-item[data-agent-id]").length, b: document.querySelectorAll("button").length })`;
-  const value = await new Promise<string>((resolve, reject) => {
-    const id = Math.floor(Math.random() * 1e9);
-    const timer = setTimeout(() => reject(new Error("probe timed out")), PROBE_TIMEOUT_MS);
-    const onMessage = (ev: { data: string }) => {
-      const msg = JSON.parse(String(ev.data));
-      if (msg.id !== id) return;
-      clearTimeout(timer);
-      ws.removeEventListener("message", onMessage);
-      resolve(msg.result?.result?.value ?? "{}");
-    };
-    ws.addEventListener("message", onMessage);
-    ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, returnByValue: true } }));
-  });
-  try {
-    const sig = JSON.parse(value) as { s?: number; b?: number };
-    return (sig.s || 0) * 1000 + (sig.b || 0);
-  } catch {
-    return -1;
   }
 }
 
@@ -161,25 +160,36 @@ export class CDP {
     if (await serviceAvailable()) return CDP.connectService();
     const targets = await listTargets(port);
     if (!targets) throw new NotConnectedError(port);
-    const page = targets.find(isMainWindow);
-    if (!page) throw new Error(`Debug port ${port} is open, but no Grok Bot window was found on it.`);
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise<void>((resolve, reject) => {
-      ws.addEventListener("open", () => resolve(), { once: true });
-      ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
+    const open = async (t: Target) => new CDP(wsTransport(await openSocket(t.webSocketDebuggerUrl)));
+    const page = await pickWindow(targets, async (t) => {
+      const cdp = await open(t);
+      try {
+        return await withTimeout(cdp.eval<number>(WINDOW_SCORE), "reading a Grok Bot window");
+      } finally {
+        cdp.close();
+      }
     });
-    return new CDP(wsTransport(ws));
+    if (!page) throw new Error(`Debug port ${port} is open, but no Grok Bot window was found on it.`);
+    return open(page);
   }
 
   /** Connect through `grokbot service`, which holds Grok Bot's debug pipe, and attach to the main window. */
   private static async connectService(): Promise<CDP> {
     const cdp = new CDP(await socketTransport(serviceSocketPath()));
     try {
-      const { targetInfos } = await cdp.send<{ targetInfos: { targetId: string; type: string; url: string }[] }>("Target.getTargets");
-      const page = targetInfos.find(isMainWindow);
+      type Info = { targetId: string; type: string; url: string };
+      const { targetInfos } = await withTimeout(cdp.send<{ targetInfos: Info[] }>("Target.getTargets"), "listing Grok Bot's windows");
+      const sessions = new Map<string, string>();
+      const page = await pickWindow(targetInfos, async ({ targetId }) => {
+        cdp.sessionId = undefined;
+        const attach = cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+        const { sessionId } = await withTimeout(attach, "attaching to a Grok Bot window");
+        sessions.set(targetId, sessionId);
+        cdp.sessionId = sessionId;
+        return withTimeout(cdp.eval<number>(WINDOW_SCORE), "reading a Grok Bot window");
+      });
       if (!page) throw new Error("The grokbot service is running, but no Grok Bot window was found.");
-      const { sessionId } = await cdp.send<{ sessionId: string }>("Target.attachToTarget", { targetId: page.targetId, flatten: true });
-      cdp.sessionId = sessionId;
+      cdp.sessionId = sessions.get(page.targetId);
       return cdp;
     } catch (e) {
       cdp.close();

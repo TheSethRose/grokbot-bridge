@@ -12,6 +12,84 @@ import { existsSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+
+// src/pipe-mux.ts
+function onFrames(stream, cb) {
+  let buf = "";
+  stream.setEncoding("utf8");
+  stream.on("data", (text) => {
+    buf += text;
+    for (let i = buf.indexOf("\x00");i >= 0; i = buf.indexOf("\x00")) {
+      const frame = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      cb(frame);
+    }
+  });
+}
+
+class PipeMux {
+  toBrowser;
+  nextClient = 0;
+  nextId = 0;
+  clients = new Map;
+  pending = new Map;
+  sessions = new Map;
+  constructor(toBrowser) {
+    this.toBrowser = toBrowser;
+  }
+  addClient(write) {
+    const id = ++this.nextClient;
+    this.clients.set(id, write);
+    return id;
+  }
+  fromClient(client, raw) {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+      if (typeof msg !== "object" || msg === null)
+        throw new Error("not an object");
+    } catch {
+      this.clients.get(client)?.(JSON.stringify({ error: { message: `invalid CDP message: received ${JSON.stringify(raw.slice(0, 80))}, expected a JSON object` } }));
+      return;
+    }
+    if (typeof msg.id !== "number")
+      return;
+    const id = ++this.nextId;
+    this.pending.set(id, { client, id: msg.id, attach: msg.method === "Target.attachToTarget" });
+    this.toBrowser(JSON.stringify({ ...msg, id }));
+  }
+  fromBrowser(raw) {
+    const msg = JSON.parse(raw);
+    if (typeof msg.id === "number") {
+      const p = this.pending.get(msg.id);
+      if (!p)
+        return;
+      this.pending.delete(msg.id);
+      const sessionId = msg.result?.sessionId;
+      if (p.attach && sessionId)
+        this.sessions.set(sessionId, p.client);
+      this.clients.get(p.client)?.(JSON.stringify({ ...msg, id: p.id }));
+      return;
+    }
+    const owner = msg.sessionId ? this.sessions.get(msg.sessionId) : undefined;
+    if (owner !== undefined)
+      this.clients.get(owner)?.(raw);
+  }
+  removeClient(client) {
+    this.clients.delete(client);
+    for (const [id, p] of this.pending)
+      if (p.client === client)
+        this.pending.delete(id);
+    for (const [sessionId, owner] of this.sessions) {
+      if (owner !== client)
+        continue;
+      this.sessions.delete(sessionId);
+      this.toBrowser(JSON.stringify({ id: ++this.nextId, method: "Target.detachFromTarget", params: { sessionId } }));
+    }
+  }
+}
+
+// src/cdp.ts
 var DEFAULT_PORT = 9333;
 function cdpPort() {
   const n = Number(process.env.GROKBOT_CDP_PORT || DEFAULT_PORT);
@@ -31,21 +109,15 @@ function serviceSocketPath() {
   if (process.env.GROKBOT_SOCKET)
     return process.env.GROKBOT_SOCKET;
   const runtime = process.env.XDG_RUNTIME_DIR;
-  return runtime ? join(runtime, "grokbot", "cdp.sock") : join(homedir(), ".grokbot", "cdp.sock");
+  return runtime ? join(runtime, "grokbot", "cdp.sock") : join(homedir(), ".grokbot-bridge", "cdp.sock");
 }
 function socketTransport(path) {
   return new Promise((resolve, reject) => {
     const sock = createConnection(path);
-    let buf = "";
     const listeners = [];
-    sock.on("data", (d) => {
-      buf += d.toString("utf8");
-      for (let i = buf.indexOf("\x00");i >= 0; i = buf.indexOf("\x00")) {
-        const text = buf.slice(0, i);
-        buf = buf.slice(i + 1);
-        for (const l of listeners)
-          l(text);
-      }
+    onFrames(sock, (text) => {
+      for (const l of listeners)
+        l(text);
     });
     sock.once("error", reject);
     sock.once("connect", () => resolve({
@@ -75,49 +147,47 @@ async function serviceAvailable() {
     return false;
   }
 }
-var isMainWindow = (t) => t.type === "page" && /app\.asar|\/renderer\/index\.html/.test(t.url);
+var PROBE_TIMEOUT_MS = 4000;
+function withTimeout(work, what) {
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out ${what}`)), PROBE_TIMEOUT_MS);
+  });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+function openSocket(url) {
+  const ws = new WebSocket(url);
+  const opened = new Promise((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(ws), { once: true });
+    ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
+  });
+  return withTimeout(opened, "opening the CDP websocket").catch((e) => {
+    ws.close();
+    throw e;
+  });
+}
+var WINDOW_SCORE = `document.querySelectorAll(".sand-agent-item[data-agent-id]").length * 1000 + document.querySelectorAll("button").length`;
+async function pickWindow(targets, score) {
+  const isRenderer = (t) => /\/renderer\/index\.html/.test(t.url);
+  const pages = targets.filter((t) => t.type === "page" && (isRenderer(t) || /app\.asar/.test(t.url)));
+  let best = null;
+  let bestScore = -1;
+  for (const page of [...pages.filter(isRenderer), ...pages.filter((t) => !isRenderer(t))].slice(0, 6)) {
+    const n = await score(page).catch(() => -1);
+    if (n > bestScore) {
+      bestScore = n;
+      best = page;
+    }
+    if (n >= 1000)
+      break;
+  }
+  return best;
+}
 
 class NotConnectedError extends Error {
   constructor(port) {
     super(`Grok Bot isn't reachable on debug port ${port}. Run \`grokbot launch\` first.`);
     this.name = "NotConnectedError";
-  }
-}
-var PROBE_TIMEOUT_MS = 4000;
-function openSocket(url) {
-  const ws = new WebSocket(url);
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error("Timed out opening the CDP websocket"));
-      ws.close();
-    }, PROBE_TIMEOUT_MS);
-    ws.addEventListener("open", () => resolve(ws), { once: true });
-    ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
-    ws.addEventListener("open", () => clearTimeout(timer), { once: true });
-    ws.addEventListener("error", () => clearTimeout(timer), { once: true });
-  });
-}
-async function probeScore(ws) {
-  const expr = `JSON.stringify({ s: document.querySelectorAll(".sand-agent-item[data-agent-id]").length, b: document.querySelectorAll("button").length })`;
-  const value = await new Promise((resolve, reject) => {
-    const id = Math.floor(Math.random() * 1e9);
-    const timer = setTimeout(() => reject(new Error("probe timed out")), PROBE_TIMEOUT_MS);
-    const onMessage = (ev) => {
-      const msg = JSON.parse(String(ev.data));
-      if (msg.id !== id)
-        return;
-      clearTimeout(timer);
-      ws.removeEventListener("message", onMessage);
-      resolve(msg.result?.result?.value ?? "{}");
-    };
-    ws.addEventListener("message", onMessage);
-    ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, returnByValue: true } }));
-  });
-  try {
-    const sig = JSON.parse(value);
-    return (sig.s || 0) * 1000 + (sig.b || 0);
-  } catch {
-    return -1;
   }
 }
 
@@ -154,25 +224,35 @@ class CDP {
     const targets = await listTargets(port);
     if (!targets)
       throw new NotConnectedError(port);
-    const page = targets.find(isMainWindow);
+    const open = async (t) => new CDP(wsTransport(await openSocket(t.webSocketDebuggerUrl)));
+    const page = await pickWindow(targets, async (t) => {
+      const cdp = await open(t);
+      try {
+        return await withTimeout(cdp.eval(WINDOW_SCORE), "reading a Grok Bot window");
+      } finally {
+        cdp.close();
+      }
+    });
     if (!page)
       throw new Error(`Debug port ${port} is open, but no Grok Bot window was found on it.`);
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((resolve, reject) => {
-      ws.addEventListener("open", () => resolve(), { once: true });
-      ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
-    });
-    return new CDP(wsTransport(ws));
+    return open(page);
   }
   static async connectService() {
     const cdp = new CDP(await socketTransport(serviceSocketPath()));
     try {
-      const { targetInfos } = await cdp.send("Target.getTargets");
-      const page = targetInfos.find(isMainWindow);
+      const { targetInfos } = await withTimeout(cdp.send("Target.getTargets"), "listing Grok Bot's windows");
+      const sessions = new Map;
+      const page = await pickWindow(targetInfos, async ({ targetId }) => {
+        cdp.sessionId = undefined;
+        const attach = cdp.send("Target.attachToTarget", { targetId, flatten: true });
+        const { sessionId } = await withTimeout(attach, "attaching to a Grok Bot window");
+        sessions.set(targetId, sessionId);
+        cdp.sessionId = sessionId;
+        return withTimeout(cdp.eval(WINDOW_SCORE), "reading a Grok Bot window");
+      });
       if (!page)
         throw new Error("The grokbot service is running, but no Grok Bot window was found.");
-      const { sessionId } = await cdp.send("Target.attachToTarget", { targetId: page.targetId, flatten: true });
-      cdp.sessionId = sessionId;
+      cdp.sessionId = sessions.get(page.targetId);
       return cdp;
     } catch (e) {
       cdp.close();
@@ -278,7 +358,7 @@ function linuxAppCandidates(home) {
 }
 function processMatchArgs(platform) {
   if (platform === "darwin")
-    return ["-f", "Grok Bot.app/Contents/MacOS/Grok Bot"];
+    return ["-x", PROCESS_NAME];
   return ["-x", "grok-bot"];
 }
 function findApp() {
@@ -332,8 +412,42 @@ function start(app, args) {
   }
 }
 var SERVICE_UNIT = "grokbot.service";
+var SERVICE_LABEL = "grokbot-bridge.service";
 function serviceUnitPath() {
+  if (process.platform === "darwin")
+    return join2(homedir2(), "Library", "LaunchAgents", `${SERVICE_LABEL}.plist`);
   return join2(process.env.XDG_CONFIG_HOME || join2(homedir2(), ".config"), "systemd", "user", SERVICE_UNIT);
+}
+var SERVICE_LOG = join2(homedir2(), ".grokbot-bridge", "service.log");
+function serviceInstalled() {
+  return (process.platform === "darwin" || process.platform === "linux") && existsSync2(serviceUnitPath());
+}
+async function startService() {
+  if (!serviceInstalled())
+    throw new Error("The grokbot service isn't installed. Run: grokbot service install");
+  if (process.platform === "darwin") {
+    const domain = `gui/${process.getuid?.()}`;
+    await run("launchctl", ["bootout", `${domain}/${SERVICE_LABEL}`]).catch(() => {});
+    for (let i = 0;; i++) {
+      try {
+        await run("launchctl", ["bootstrap", domain, serviceUnitPath()]);
+        break;
+      } catch (e) {
+        if (i >= 10)
+          throw e;
+        await sleep(500);
+      }
+    }
+    await run("launchctl", ["kickstart", `${domain}/${SERVICE_LABEL}`]);
+  } else
+    await run("systemctl", ["--user", "start", SERVICE_UNIT]);
+  for (let i = 0;i < 120 && !await serviceAvailable(); i++)
+    await sleep(250);
+  if (!await serviceAvailable()) {
+    const log = process.platform === "darwin" ? SERVICE_LOG : `journalctl --user -u ${SERVICE_UNIT}`;
+    throw new Error(`The grokbot service didn't come up. See: ${log}`);
+  }
+  await waitForMainWindow(cdpPort());
 }
 function launchPlan(s) {
   if (s.serviceUp)
@@ -346,24 +460,20 @@ async function launch() {
   const port = cdpPort();
   const plan = launchPlan({
     serviceUp: await serviceAvailable(),
-    serviceInstalled: process.platform === "linux" && existsSync2(serviceUnitPath()),
+    serviceInstalled: serviceInstalled(),
     portOpen: await listTargets(port) !== null
   });
   if (plan === "use-service")
     return { port, restarted: false, service: true };
   if (plan === "use-port")
     return { port, restarted: false };
+  const app = plan === "restart-with-port" ? findApp() : null;
   await quit();
-  if (plan === "start-service") {
-    await run("systemctl", ["--user", "start", SERVICE_UNIT]);
-    for (let i = 0;i < 120 && !await serviceAvailable(); i++)
-      await sleep(250);
-    if (!await serviceAvailable())
-      throw new Error(`${SERVICE_UNIT} didn't come up. See: journalctl --user -u ${SERVICE_UNIT}`);
-    await waitForMainWindow(port);
+  if (!app) {
+    await startService();
     return { port, restarted: true, service: true };
   }
-  start(findApp(), [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"]);
+  start(app, [`--remote-debugging-port=${port}`, "--remote-debugging-address=127.0.0.1"]);
   for (let i = 0;i < 80; i++) {
     if (await listTargets(port)) {
       await waitForMainWindow(port);
@@ -1277,87 +1387,11 @@ function serveMcp() {
 }
 
 // src/service.ts
-import { execFile as execFile2, spawn as spawn2 } from "node:child_process";
+import { spawn as spawn2 } from "node:child_process";
 import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { dirname } from "node:path";
-import { promisify as promisify2 } from "node:util";
-
-// src/pipe-mux.ts
-class PipeMux {
-  toBrowser;
-  nextClient = 0;
-  nextId = 0;
-  clients = new Map;
-  pending = new Map;
-  sessions = new Map;
-  constructor(toBrowser) {
-    this.toBrowser = toBrowser;
-  }
-  addClient(write) {
-    const id = ++this.nextClient;
-    this.clients.set(id, write);
-    return id;
-  }
-  fromClient(client, raw) {
-    let msg;
-    try {
-      msg = JSON.parse(raw);
-    } catch {
-      this.clients.get(client)?.(JSON.stringify({ error: { message: `invalid CDP message: received ${JSON.stringify(raw.slice(0, 80))}, expected JSON` } }));
-      return;
-    }
-    if (typeof msg.id !== "number")
-      return;
-    const id = ++this.nextId;
-    this.pending.set(id, { client, id: msg.id, attach: msg.method === "Target.attachToTarget" });
-    this.toBrowser(JSON.stringify({ ...msg, id }));
-  }
-  fromBrowser(raw) {
-    const msg = JSON.parse(raw);
-    if (typeof msg.id === "number") {
-      const p = this.pending.get(msg.id);
-      if (!p)
-        return;
-      this.pending.delete(msg.id);
-      const sessionId = msg.result?.sessionId;
-      if (p.attach && sessionId)
-        this.sessions.set(sessionId, p.client);
-      this.clients.get(p.client)?.(JSON.stringify({ ...msg, id: p.id }));
-      return;
-    }
-    const owner = msg.sessionId ? this.sessions.get(msg.sessionId) : undefined;
-    if (owner !== undefined)
-      this.clients.get(owner)?.(raw);
-  }
-  removeClient(client) {
-    this.clients.delete(client);
-    for (const [id, p] of this.pending)
-      if (p.client === client)
-        this.pending.delete(id);
-    for (const [sessionId, owner] of this.sessions) {
-      if (owner !== client)
-        continue;
-      this.sessions.delete(sessionId);
-      this.toBrowser(JSON.stringify({ id: ++this.nextId, method: "Target.detachFromTarget", params: { sessionId } }));
-    }
-  }
-}
-
-// src/service.ts
-var run2 = promisify2(execFile2);
-var UNIT_NAME = SERVICE_UNIT;
+import { dirname, join as join4 } from "node:path";
 var SERVICE_CONFLICT_EXIT = 2;
-function onFrames(stream, cb) {
-  let buf = "";
-  stream.on("data", (d) => {
-    buf += d.toString("utf8");
-    for (let i = buf.indexOf("\x00");i >= 0; i = buf.indexOf("\x00")) {
-      cb(buf.slice(0, i));
-      buf = buf.slice(i + 1);
-    }
-  });
-}
 async function runService() {
   const path = serviceSocketPath();
   const conflict = await serviceAvailable() ? `The grokbot service is already running (${path}).` : await isRunning() ? "Grok Bot is already open without the service. Quit it, then start the service." : null;
@@ -1369,54 +1403,97 @@ async function runService() {
   mkdirSync(dirname(path), { recursive: true, mode: 448 });
   chmodSync(dirname(path), 448);
   rmSync(path, { force: true });
-  const app = spawn2(findApp(), ["--remote-debugging-pipe"], { stdio: ["ignore", "inherit", "inherit", "pipe", "pipe"] });
+  const found = findApp();
+  const mac = process.platform === "darwin";
+  const output = mac ? "ignore" : "inherit";
+  const bin = mac && found.endsWith(".app") ? join4(found, "Contents/MacOS/Grok Bot") : found;
+  const app = spawn2(bin, ["--remote-debugging-pipe"], { stdio: ["ignore", output, output, "pipe", "pipe"] });
   const toApp = app.stdio[3];
+  toApp.on("error", () => {});
   const mux = new PipeMux((text) => toApp.write(`${text}\x00`));
   onFrames(app.stdio[4], (text) => mux.fromBrowser(text));
+  const clients = new Set;
   const server = createServer((sock) => {
+    clients.add(sock);
     const client = mux.addClient((text) => sock.write(`${text}\x00`));
     onFrames(sock, (text) => mux.fromClient(client, text));
-    sock.on("close", () => mux.removeClient(client));
+    sock.on("close", () => {
+      clients.delete(sock);
+      mux.removeClient(client);
+    });
     sock.on("error", () => sock.destroy());
   });
-  await new Promise((resolve2) => server.listen(path, resolve2));
+  await new Promise((resolve) => server.listen(path, resolve));
   chmodSync(path, 384);
   console.error(`[grokbot] Service ready on ${path}.`);
   const stopApp = () => app.kill("SIGTERM");
   process.once("SIGTERM", stopApp);
   process.once("SIGINT", stopApp);
-  const code = await new Promise((resolve2) => app.once("exit", (c, signal) => resolve2(c ?? signal ?? "unknown")));
+  const code = await new Promise((resolve) => app.once("exit", (c, signal) => resolve(c ?? signal ?? "unknown")));
   console.error(`[grokbot] Grok Bot exited (${code}); stopping the service.`);
   server.close();
+  for (const sock of clients)
+    sock.destroy();
   rmSync(path, { force: true });
 }
 async function openApp(args) {
-  if (await serviceAvailable()) {
-    spawn2(findApp(), args, { detached: true, stdio: "ignore" }).unref();
-    return;
+  if (!await serviceAvailable() && !await isRunning()) {
+    await startService();
+    if (!args.length)
+      return;
   }
-  await run2("systemctl", ["--user", "start", UNIT_NAME]);
+  const [cmd, cmdArgs] = process.platform === "darwin" ? ["open", ["-a", findApp(), ...args]] : [findApp(), args];
+  spawn2(cmd, cmdArgs, { detached: true, stdio: "ignore" }).unref();
 }
-function installService(cliPath) {
-  const unitPath = serviceUnitPath();
+function stableNodePath(path) {
+  return path.replace(/\/Cellar\/([^/]+)\/[^/]+\//, "/opt/$1/");
+}
+function systemdUnit(cliPath) {
   const env = process.env.GROKBOT_APP ? `Environment=${JSON.stringify(`GROKBOT_APP=${process.env.GROKBOT_APP}`)}
 ` : "";
-  mkdirSync(dirname(unitPath), { recursive: true });
-  writeFileSync(unitPath, `[Unit]
+  return `[Unit]
 Description=Grok Bot with a private debug pipe for grokbot-bridge
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-${env}ExecStart=${JSON.stringify(process.execPath)} ${JSON.stringify(cliPath)} service
+${env}ExecStart=${JSON.stringify(stableNodePath(process.execPath))} ${JSON.stringify(cliPath)} service
 Restart=on-failure
 RestartSec=3
 RestartPreventExitStatus=${SERVICE_CONFLICT_EXIT}
 
 [Install]
 WantedBy=graphical-session.target
-`);
-  return unitPath;
+`;
+}
+function launchdPlist(cliPath) {
+  const str = (v) => `<string>${v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}</string>`;
+  const env = process.env.GROKBOT_APP ? `  <key>EnvironmentVariables</key>
+  <dict><key>GROKBOT_APP</key>${str(process.env.GROKBOT_APP)}</dict>
+` : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>${str(SERVICE_LABEL)}
+  <key>ProgramArguments</key>
+  <array>${str(stableNodePath(process.execPath))}${str(cliPath)}<string>service</string></array>
+${env}  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardErrorPath</key>${str(SERVICE_LOG)}
+</dict>
+</plist>
+`;
+}
+function installService(cliPath) {
+  const mac = process.platform === "darwin";
+  if (!mac && process.platform !== "linux")
+    throw new Error("grokbot service works on macOS and Linux only.");
+  const path = serviceUnitPath();
+  mkdirSync(dirname(path), { recursive: true });
+  if (mac)
+    mkdirSync(dirname(SERVICE_LOG), { recursive: true, mode: 448 });
+  writeFileSync(path, mac ? launchdPlist(cliPath) : systemdUnit(cliPath));
+  return path;
 }
 
 // src/cli.ts
@@ -1444,9 +1521,9 @@ Usage:
   grokbot launch                    (Re)start Grok Bot with the local debug port
   grokbot restore                   Restart Grok Bot normally (closes the port)
   grokbot mcp                       Run as an MCP server over stdio
-  grokbot service                   Run Grok Bot with a private debug pipe instead of a port (Linux, under systemd)
-  grokbot service install           Write the systemd --user unit for the service
-  grokbot open [url]                Open Grok Bot through the service (for the desktop launcher)
+  grokbot service                   Run Grok Bot with a private debug pipe instead of a port (started by launchd or systemd)
+  grokbot service install           Set up the service (macOS and Linux)
+  grokbot open [url]                Open Grok Bot through the service
 
 Options:
   --file <path>     ask/send: attach a file (repeat for several, 25 MB each)
@@ -1587,8 +1664,9 @@ async function main() {
       if (args[0] !== "install")
         return runService();
       const unit = installService(process.argv[1]);
-      return out({ unit }, () => `Wrote ${unit}. Start it with:
-  systemctl --user daemon-reload && systemctl --user enable --now ${UNIT_NAME}`);
+      return out({ unit }, () => process.platform === "darwin" ? `Wrote ${unit}. Start it with:
+  grokbot open` : `Wrote ${unit}. Start it with:
+  systemctl --user daemon-reload && systemctl --user enable --now ${SERVICE_UNIT}`);
     }
     case "open":
       return openApp(args);

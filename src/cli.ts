@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { launch, restore } from "./app.ts";
+import { launch, restore, SERVICE_UNIT } from "./app.ts";
 import {
   ask,
   type BotEvent,
@@ -20,7 +20,7 @@ import { CDP, cdpPort, listTargets, serviceAvailable } from "./cdp.ts";
 import { serveMcp } from "./mcp.ts";
 import { createBot, deleteBot, updateBot } from "./roster.ts";
 import { changeRoutine, listRoutines, type Routine, type RoutineChange, type RoutineChangeResult, runRoutine } from "./routines.ts";
-import { installService, openApp, runService, UNIT_NAME } from "./service.ts";
+import { installService, openApp, runService } from "./service.ts";
 import { VERSION } from "./version.ts";
 
 const USAGE = `grokbot ${VERSION} — talk to your Grok Bots from the terminal or any agent
@@ -47,9 +47,9 @@ Usage:
   grokbot launch                    (Re)start Grok Bot with the local debug port
   grokbot restore                   Restart Grok Bot normally (closes the port)
   grokbot mcp                       Run as an MCP server over stdio
-  grokbot service                   Run Grok Bot with a private debug pipe instead of a port (Linux, under systemd)
-  grokbot service install           Write the systemd --user unit for the service
-  grokbot open [url]                Open Grok Bot through the service (for the desktop launcher)
+  grokbot service                   Run Grok Bot with a private debug pipe instead of a port (started by launchd or systemd)
+  grokbot service install           Set up the service (macOS and Linux)
+  grokbot open [url]                Open Grok Bot through the service
 
 Options:
   --file <path>     ask/send: attach a file (repeat for several, 25 MB each)
@@ -188,9 +188,10 @@ async function main() {
     case "service": {
       if (args[0] !== "install") return runService();
       const unit = installService(process.argv[1]);
-      return out(
-        { unit },
-        () => `Wrote ${unit}. Start it with:\n  systemctl --user daemon-reload && systemctl --user enable --now ${UNIT_NAME}`,
+      return out({ unit }, () =>
+        process.platform === "darwin"
+          ? `Wrote ${unit}. Start it with:\n  grokbot open`
+          : `Wrote ${unit}. Start it with:\n  systemctl --user daemon-reload && systemctl --user enable --now ${SERVICE_UNIT}`,
       );
     }
     case "open":

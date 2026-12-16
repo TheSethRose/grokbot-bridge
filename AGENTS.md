@@ -24,7 +24,8 @@
 
 - `src/cli.ts`: argument parsing, help text, output formatting, exit codes (`ask`/`wait`: 0 done, 2 timeout, 3 needs input).
 - `src/mcp.ts`: MCP tool definitions and dispatch. Keep tool names and arguments in step with the CLI.
-- `src/cdp.ts`: minimal CDP client (`eval`, `call`, `bind` for page-to-CLI events).
+- `src/cdp.ts`: minimal CDP client (`eval`, `call`, `bind` for page-to-CLI events), over the debug port or the service's socket. `pickWindow` finds the main window.
+- `src/service.ts`: `grokbot service`, which starts Grok Bot with `--remote-debugging-pipe` under launchd or systemd. `src/pipe-mux.ts` shares that pipe between clients.
 - `src/page.ts`: the only place that finds app internals (`store(name, method)`, `ACCOUNT_SLOT`), plus shared page-side helpers (`PAGE_ERROR`, `PAGE_AWAKE`).
 - `src/bot.ts`: Bot list, transcripts, send (with files), `wait`/`watch`, `stop`, `download`, `usage`.
 - `src/roster.ts`: create, update and delete Bots. `src/routines.ts`: routines; changes are sent to the Bot as a message (it uses its own routine tools and ends with a `GROKBOT_RESULT` JSON line), list and run-now use the app store only while the computer is awake. Routines added through the app store didn't persist in testing, so don't move changes back there without re-testing. `src/app.ts`: finding, launching and restoring the app.

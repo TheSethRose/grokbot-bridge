@@ -2,6 +2,23 @@
 // in different agent sessions). Each client numbers its own messages, so ids are remapped on the
 // way in and back on the way out; page events carry a sessionId and go to whoever attached it.
 
+import type { Readable } from "node:stream";
+
+/** Splits a stream of NUL-terminated messages, the framing of both the CDP pipe and the socket. */
+export function onFrames(stream: Readable, cb: (text: string) => void): void {
+  let buf = "";
+  // Decodes across chunks, so a character split between two reads stays intact.
+  stream.setEncoding("utf8");
+  stream.on("data", (text: string) => {
+    buf += text;
+    for (let i = buf.indexOf("\0"); i >= 0; i = buf.indexOf("\0")) {
+      const frame = buf.slice(0, i);
+      buf = buf.slice(i + 1);
+      cb(frame);
+    }
+  });
+}
+
 type Message = { id?: number; method?: string; params?: Record<string, unknown>; sessionId?: string; result?: unknown };
 type Pending = { client: number; id: number; attach: boolean };
 
@@ -24,9 +41,10 @@ export class PipeMux {
     let msg: Message;
     try {
       msg = JSON.parse(raw);
+      if (typeof msg !== "object" || msg === null) throw new Error("not an object");
     } catch {
       this.clients.get(client)?.(
-        JSON.stringify({ error: { message: `invalid CDP message: received ${JSON.stringify(raw.slice(0, 80))}, expected JSON` } }),
+        JSON.stringify({ error: { message: `invalid CDP message: received ${JSON.stringify(raw.slice(0, 80))}, expected a JSON object` } }),
       );
       return;
     }

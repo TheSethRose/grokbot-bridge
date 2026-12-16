@@ -1,9 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 import { launchPlan } from "../src/app.ts";
-import { installService, SERVICE_CONFLICT_EXIT } from "../src/service.ts";
+import { launchdPlist, SERVICE_CONFLICT_EXIT, stableNodePath, systemdUnit } from "../src/service.ts";
 
 describe("launchPlan", () => {
   test("uses the running service and never opens a port", () => {
@@ -23,22 +20,25 @@ describe("launchPlan", () => {
   });
 });
 
-describe("installService", () => {
-  let config: string;
-  const saved = process.env.XDG_CONFIG_HOME;
-  beforeEach(() => {
-    config = mkdtempSync(join(tmpdir(), "grokbot-config-"));
-    process.env.XDG_CONFIG_HOME = config;
-  });
-  afterEach(() => {
-    process.env.XDG_CONFIG_HOME = saved;
-    rmSync(config, { recursive: true, force: true });
-  });
-
+describe("service definitions", () => {
   test("tells systemd not to restart the service when Grok Bot is already open without it", () => {
-    const unit = readFileSync(installService("/opt/grokbot/cli.js"), "utf8");
+    const unit = systemdUnit("/opt/grokbot/cli.js");
 
     expect(unit).toContain(`RestartPreventExitStatus=${SERVICE_CONFLICT_EXIT}`);
     expect(unit).toContain("Restart=on-failure");
+    expect(unit).toContain('"/opt/grokbot/cli.js" service');
+  });
+
+  test("launchd runs the service on demand and escapes paths", () => {
+    const plist = launchdPlist("/Users/a&b/cli.js");
+
+    expect(plist).toContain("<string>/Users/a&amp;b/cli.js</string><string>service</string>");
+    expect(plist).not.toContain("KeepAlive");
+    expect(plist).not.toContain("RunAtLoad");
+  });
+
+  test("uses Homebrew's stable link so a Node upgrade doesn't break the service", () => {
+    expect(stableNodePath("/opt/homebrew/Cellar/node/26.1.0/bin/node")).toBe("/opt/homebrew/opt/node/bin/node");
+    expect(stableNodePath("/usr/bin/node")).toBe("/usr/bin/node");
   });
 });
