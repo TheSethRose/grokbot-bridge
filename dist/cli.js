@@ -30,6 +30,35 @@ class NotConnectedError extends Error {
     this.name = "NotConnectedError";
   }
 }
+function openSocket(url) {
+  const ws = new WebSocket(url);
+  return new Promise((resolve, reject) => {
+    ws.addEventListener("open", () => resolve(ws), { once: true });
+    ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
+  });
+}
+async function probeScore(ws) {
+  const expr = `JSON.stringify({ s: document.querySelectorAll(".sand-agent-item[data-agent-id]").length, b: document.querySelectorAll("button").length })`;
+  const value = await new Promise((resolve, reject) => {
+    const id = Math.floor(Math.random() * 1e9);
+    const onMessage = (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id !== id)
+        return;
+      ws.removeEventListener("message", onMessage);
+      resolve(msg.result?.result?.value ?? "{}");
+    };
+    ws.addEventListener("message", onMessage);
+    ws.send(JSON.stringify({ id, method: "Runtime.evaluate", params: { expression: expr, returnByValue: true } }));
+    setTimeout(() => reject(new Error("probe timed out")), 4000);
+  });
+  try {
+    const sig = JSON.parse(value);
+    return (sig.s || 0) * 1000 + (sig.b || 0);
+  } catch {
+    return -1;
+  }
+}
 
 class CDP {
   ws;
@@ -61,15 +90,35 @@ class CDP {
     const targets = await listTargets(port);
     if (!targets)
       throw new NotConnectedError(port);
-    const page = targets.find((t) => t.type === "page" && /app\.asar|\/renderer\/index\.html/.test(t.url));
-    if (!page)
+    const pages = targets.filter((t) => t.type === "page" && /app\.asar|\/renderer\/index\.html/.test(t.url));
+    if (!pages.length)
       throw new Error(`Debug port ${port} is open, but no Grok Bot window was found on it.`);
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((resolve, reject) => {
-      ws.addEventListener("open", () => resolve(), { once: true });
-      ws.addEventListener("error", () => reject(new Error("Could not open the CDP websocket")), { once: true });
-    });
-    return new CDP(ws);
+    const ranked = [
+      ...pages.filter((t) => /\/renderer\/index\.html/.test(t.url) && !/element-pick-overlay/.test(t.url)),
+      ...pages.filter((t) => !/\/renderer\/index\.html/.test(t.url))
+    ];
+    let best = null;
+    let bestScore = -1;
+    for (const cand of ranked.slice(0, 6)) {
+      let ws = null;
+      try {
+        ws = await openSocket(cand.webSocketDebuggerUrl);
+        const score = await probeScore(ws);
+        if (score > bestScore) {
+          bestScore = score;
+          best = cand;
+        }
+        if (score >= 1000)
+          break;
+      } catch {} finally {
+        try {
+          ws?.close();
+        } catch {}
+      }
+    }
+    if (!best)
+      throw new Error(`Debug port ${port} is open, but no Grok Bot window was found on it.`);
+    return new CDP(await openSocket(best.webSocketDebuggerUrl));
   }
   send(method, params = {}) {
     const id = ++this.nextId;

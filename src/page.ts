@@ -1,7 +1,9 @@
 // Grok Bot's renderer keeps its stores (Bot list, transcripts, send queue, routines) in
 // React context rather than on window, so they're found by walking up the component tree
 // from a rendered element. This is internal to Grok Bot (0.71.x) and may change on app
-// updates; keep the lookups here.
+// updates; keep the lookups here. Re-verified against Grok Bot 1.11.1 (2026-12-13): every
+// store name and method below is unchanged; the 1.11.x breakage was CDP target selection
+// (the app adds overlay pages to the debug port), fixed in cdp.ts.
 
 /** Page-side expression for the first React context value that passes `test` (a JS expression over `v`). Null if none. */
 function contextValue(test: string): string {
